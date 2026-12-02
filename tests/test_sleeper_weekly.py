@@ -194,3 +194,30 @@ def test_unknown_schedule_keeps_a_week_sleeper_has_moved_past(monkeypatch, tmp_p
     monkeypatch.setattr(loader, "_expected_teams_by_week", lambda season: {})
     df = loader.get_sleeper_weekly_data(season=2026)
     assert sorted(df["week"].unique()) == [1, 2, 3]
+
+
+def test_unknown_schedule_drops_a_week_waiting_on_monday_night(monkeypatch, tmp_path):
+    """26 of 28 scheduled teams have played (Sunday done, MNF pending) and the schedule
+    is unavailable: a 26-team floor would accept the half-played week."""
+    teams = [f"T{i:02d}" for i in range(32)]
+
+    class _Sunday:
+        def __init__(self, cache_dir=None):
+            pass
+
+        def get_nfl_state(self):
+            return {"season": "2026", "week": 2, "season_type": "regular"}
+
+        def get_all_players(self):
+            return {f"{t}-wr": {"full_name": f"{t} WR", "position": "WR", "team": t} for t in teams}
+
+        def get_week_stats(self, season, week, ttl_hours=None, force_refresh=False):
+            reported = teams[:28] if week == 1 else teams[:26]
+            return [_line(f"{t}-wr", t, "WR", off_snp=50, tm_off_snp=60, rec_tgt=5, pts_ppr=8) for t in reported]
+
+    monkeypatch.setattr(sleeper_mod, "SleeperClient", _Sunday)
+    loader = DataLoader(cache_dir=tmp_path)
+    monkeypatch.setattr(loader, "_expected_teams_by_week", lambda season: {})
+    df = loader.get_sleeper_weekly_data(season=2026)
+    assert sorted(df["week"].unique()) == [1]
+    assert df.attrs["data_through_week"] == 1

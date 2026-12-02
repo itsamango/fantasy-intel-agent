@@ -254,17 +254,27 @@ def test_waiver_cache_respects_swap_count():
     assert len(one) == 1 and len(three) == 2
 
 
-def test_trade_gets_no_credit_for_the_backup_qb_swap():
-    """2-for-1: the open spot must not be credited with the free agent the user
-    could already have added by dropping the backup QB."""
-    shape, outs, roster = _backup_qb_league()
-    v = RosValuator(shape, outs, n_sims=200)
-    them = RosterState(["p1", "p2"], [])
-    res = evaluate_trade(v, roster, them, ["w2", "w3"], ["p1"], ["rb_fa", "wr_fa"])
-    baseline = [(m["drop_name"], m["add_name"]) for m in res["you"]["waiver_moves"]]
-    assert "QB2" in [d for d, _ in baseline]
-    # both free agents are already in the baseline: the open spot adds nobody
-    assert {a for _, a in baseline} == {"RB_FA", "WR_FA"}
+def test_trade_baseline_drops_the_backup_qb():
+    """2-for-1: the trade is measured against the roster after the best free move,
+    which drops the backup QB. Seven untraded teammates project lower than him, so
+    a search limited to the 6 lowest (minus the traded players) never finds it and
+    drops useful depth instead (R2 here)."""
+    shape = LeagueShape({"QB": 1, "RB": 1, "WR": 1, "TE": 0}, {}, 11, 0, WEEKS, {15, 16, 17})
+    outs = {
+        "qb1": _o("qb1", "QB", 20), "qb2": _o("qb2", "QB", 15),
+        "r1": _o("r1", "RB", 12, 0.5), "r2": _o("r2", "RB", 10, 0.5), "r3": _o("r3", "RB", 10, 0.5),
+        "r4": _o("r4", "RB", 10, 0.5),
+        "w1": _o("w1", "WR", 12, 0.5), "w2": _o("w2", "WR", 9, 0.5), "w3": _o("w3", "WR", 9, 0.5),
+        "w4": _o("w4", "WR", 8, 0.5), "w5": _o("w5", "WR", 8, 0.5),
+        "rb_fa": _o("rb_fa", "RB", 14, 0.6), "p1": _o("p1", "WR", 13, 0.9), "p2": _o("p2", "RB", 6),
+    }
+    roster = RosterState(["qb1", "qb2", "r1", "r2", "r3", "r4", "w1", "w2", "w3", "w4", "w5"], [])
+    untraded = [p for p in roster.active if p not in ("w4", "w5")]
+    assert sorted(untraded, key=lambda p: outs[p].ros_expected()).index("qb2") >= 6
+    v = RosValuator(shape, outs, n_sims=300)
+    res = evaluate_trade(v, roster, RosterState(["p1", "p2"], []), ["w4", "w5"], ["p1"], ["rb_fa"])
+    assert [(m["drop_name"], m["add_name"]) for m in res["you"]["waiver_moves"]] == [("QB2", "RB_FA")]
+    # the free agent is in the baseline, so the trade's open spot is not credited with him
     assert res["you"]["adds"] == []
 
 
@@ -327,13 +337,30 @@ def test_simulated_lineup_matches_exact_solver_with_mixed_flex():
         assert got[w] == pytest.approx(acc / 150, rel=1e-9)
 
 
-def test_tied_values_give_identical_results_in_any_order():
-    shape = LeagueShape({"QB": 0, "RB": 0, "WR": 1, "TE": 0}, {"REC_FLEX": 1, "WRRB_FLEX": 1}, 6, 0, WEEKS, set())
-    outs = {"w": _o("w", "WR", 10, 0.7), "t": _o("t", "TE", 10, 0.7), "w2": _o("w2", "WR", 10, 0.7),
-            "r": _o("r", "RB", 3, 0.7)}
-    a = RosValuator(shape, outs, n_sims=100).team_value(["w", "t", "w2", "r"]).total
-    b = RosValuator(shape, dict(reversed(list(outs.items()))), n_sims=100).team_value(["r", "w2", "t", "w"]).total
-    assert a == b
+_TIE_SCRIPT = """
+from fantasy_intel.analytics.ros_value import LeagueShape, PlayerOutlook, RosValuator
+W = [11, 12, 13]
+def o(pid, pos, pts):
+    return PlayerOutlook(pid, pid, pos, "KC", None, {w: pts for w in W}, {w: 0.7 for w in W})
+shape = LeagueShape({"QB": 0, "RB": 0, "WR": 1, "TE": 0}, {"REC_FLEX": 1, "WRRB_FLEX": 1}, 6, 0, W, set())
+outs = {"w": o("w", "WR", 10), "t": o("t", "TE", 10), "w2": o("w2", "WR", 10), "r": o("r", "RB", 3)}
+print(repr(RosValuator(shape, outs, n_sims=100).team_value(list(outs)).total))
+"""
+
+
+def test_tied_values_give_identical_results_in_every_process():
+    """Player-set iteration order depends on the per-process string hash seed; with
+    tied WR/TE values the lineup (and so the value) must not."""
+    import os
+    import subprocess
+    import sys
+
+    results = set()
+    for seed in range(1, 9):
+        env = dict(os.environ, PYTHONHASHSEED=str(seed))
+        out = subprocess.run([sys.executable, "-c", _TIE_SCRIPT], env=env, capture_output=True, text=True, check=True)
+        results.add(out.stdout.strip())
+    assert len(results) == 1, results
 
 
 # --------------------------------------------------------------------------- #
