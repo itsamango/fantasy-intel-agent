@@ -643,7 +643,13 @@ class DataLoader:
             try:
                 df = nfl.import_schedules([season])
             except Exception as e:
-                logger.warning(f"Failed to fetch NFL schedules for {season}: {e}")
+                if cache_file.exists():
+                    # A stale schedule (old Vegas lines) beats none: without it byes vanish
+                    # and played games are re-projected
+                    logger.warning(f"Failed to fetch NFL schedules for {season} ({e}); using cached copy.")
+                    dfs.append(pd.read_parquet(cache_file))
+                else:
+                    logger.warning(f"Failed to fetch NFL schedules for {season}: {e}")
                 continue
 
             df = df[[c for c in SCHEDULE_COLUMNS if c in df.columns]].copy()

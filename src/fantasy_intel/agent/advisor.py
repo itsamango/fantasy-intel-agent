@@ -45,6 +45,7 @@ from fantasy_intel.config import (
     MARKET_PLAUSIBLE_LINEUP_MIN,
     MARKET_TRADEABLE_MIN_VALUE,
     ROS_FA_CANDIDATES_PER_POS,
+    ROS_FALLBACK_PLAYED_WITHIN_WEEKS,
     ROS_WAIVER_MAX_SWAPS,
     FPOE_HISTORY_SEASONS,
     ROS_SIMS,
@@ -190,8 +191,12 @@ class FantasyAdvisor:
             return normalized
         return normalized.map(gsis_to_sleeper)
 
-    def _latest_sleeper_xfp(self, col: str = "rolling_xfp_3w") -> Dict[str, float]:
-        """Latest-week value of `col` (rolling 3-week xFP by default) per player, keyed by Sleeper id."""
+    def _latest_sleeper_xfp(self, col: str = "rolling_xfp_3w", played_within_weeks: Optional[int] = None) -> Dict[str, float]:
+        """Latest-week value of `col` (rolling 3-week xFP by default) per player, keyed by Sleeper id.
+
+        played_within_weeks: only players with a game in the dataset's last N weeks
+        (same season). Without it, a player who stopped playing weeks ago keeps his
+        old per-game value."""
         df = self._waiver_engine.df
         if (
             df is None
@@ -203,6 +208,11 @@ class FantasyAdvisor:
         key = "player_id" if "player_id" in df.columns else "player_display_name"
         sort_cols = [c for c in ("season", "week") if c in df.columns]
         latest = df.sort_values(sort_cols, kind="stable").groupby(key, sort=False).tail(1)
+        if played_within_weeks is not None:
+            if "season" in latest.columns:
+                latest = latest[latest["season"] == df["season"].max()]
+            last_week = int(df.loc[df["season"] == df["season"].max(), "week"].max()) if "season" in df.columns else int(df["week"].max())
+            latest = latest[latest["week"] > last_week - int(played_within_weeks)]
         sleeper_ids = self._resolve_sleeper_ids(latest[key])
         return {
             str(sid): float(xfp)
@@ -661,7 +671,7 @@ class FantasyAdvisor:
         if use_model_fallback:
             try:
                 self._ensure_engines([season], scoring=scoring)
-                fallback = self._latest_sleeper_xfp("proj_ppg")
+                fallback = self._latest_sleeper_xfp("proj_ppg", played_within_weeks=ROS_FALLBACK_PLAYED_WITHIN_WEEKS)
             except Exception as e:
                 notes.append(f"Model projections unavailable for unprojected players ({e}).")
 

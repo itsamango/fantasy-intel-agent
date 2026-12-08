@@ -444,3 +444,14 @@ def test_greedy_fallback_without_roster_positions():
     assert optimizer["fallback_reason"]
     assert "roster positions" in optimizer["fallback_reason"]
     assert set(optimizer["optimal_lineup"]) == {"QB", "RB1", "RB2", "WR1", "WR2", "TE1", "WR3"}
+
+
+def test_rams_player_is_not_on_bye_under_nflverse_la_code():
+    """Sleeper says LAR, nflverse schedules say LA: a Rams starter must not read as on bye."""
+    metrics = pd.DataFrame([metrics_row(1, "Rams WR", "WR", "LAR", p50=12.0)])
+    schedules = pd.DataFrame([schedule_row("LA", "KC")])
+    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules)
+    result = advisor.evaluate_lineup(make_overview([player(1, "Rams WR", "WR", "LAR")], [], roster_positions=["WR"]))
+    projections = projections_by_name(result)
+    assert projections["Rams WR"]["status"] != "OUT (bye)"
+    assert result["optimizer"]["excluded"] == []

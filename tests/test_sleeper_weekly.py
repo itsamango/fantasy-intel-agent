@@ -221,3 +221,24 @@ def test_unknown_schedule_drops_a_week_waiting_on_monday_night(monkeypatch, tmp_
     df = loader.get_sleeper_weekly_data(season=2026)
     assert sorted(df["week"].unique()) == [1]
     assert df.attrs["data_through_week"] == 1
+
+
+def test_schedule_fetch_failure_falls_back_to_stale_cache(monkeypatch, tmp_path):
+    """nflverse 404s on a refresh: the expired cached schedule (byes!) must still be used."""
+    import os
+
+    import fantasy_intel.data.loader as loader_mod
+
+    cached = pd.DataFrame([{"season": 2026, "week": 13, "home_team": "KC", "away_team": "DEN"}])
+    cache_file = tmp_path / "schedules_2026.parquet"
+    cached.to_parquet(cache_file, index=False)
+    os.utime(cache_file, (0, 0))  # far past any TTL
+
+    def boom(seasons):
+        raise OSError("HTTP Error 404: Not Found")
+
+    monkeypatch.setattr(loader_mod.nfl, "import_schedules", boom)
+    out = DataLoader(cache_dir=tmp_path).get_schedules([2026])
+    assert out[["week", "home_team", "away_team"]].to_dict("records") == [
+        {"week": 13, "home_team": "KC", "away_team": "DEN"}
+    ]

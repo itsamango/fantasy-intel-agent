@@ -404,3 +404,20 @@ def test_paired_standard_error_from_common_random_numbers():
     bumped[0] += 5.0
     se = o0.paired_se(sim.run(bumped), 0)["title"]
     assert 0.0 < se < 0.02
+
+
+def test_model_fallback_skips_players_who_stopped_playing():
+    """A player with no recent game (cut, inactive, buried) must not keep his old
+    per-game value as a projection: that made idle backs look like top pickups."""
+    from types import SimpleNamespace
+
+    adv = FantasyAdvisor.__new__(FantasyAdvisor)
+    adv._waiver_engine = SimpleNamespace(df=pd.DataFrame([
+        {"player_id": "active", "season": 2026, "week": 12, "proj_ppg": 9.0},
+        {"player_id": "lastwk", "season": 2026, "week": 11, "proj_ppg": 7.0},
+        {"player_id": "idle", "season": 2026, "week": 8, "proj_ppg": 14.0},
+        {"player_id": "old", "season": 2025, "week": 17, "proj_ppg": 15.0},
+    ]))
+    adv._resolve_sleeper_ids = lambda ids: list(ids)
+    assert adv._latest_sleeper_xfp("proj_ppg", played_within_weeks=2) == {"active": 9.0, "lastwk": 7.0}
+    assert set(adv._latest_sleeper_xfp("proj_ppg")) == {"active", "lastwk", "idle", "old"}

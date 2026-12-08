@@ -8,7 +8,13 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 
+from fantasy_intel.analytics.ros_value import TEAM_CODE_ALIASES
 from fantasy_intel.config import MATCHUP_POSTURE_MARGIN, WIND_PENALTY_THRESHOLD_MPH
+
+# Sleeper team code -> nflverse schedule codes it may appear as (LAR -> LA, ...)
+SCHEDULE_CODES_FOR_TEAM: Dict[str, List[str]] = {}
+for _sched, _sleeper in TEAM_CODE_ALIASES.items():
+    SCHEDULE_CODES_FOR_TEAM.setdefault(_sleeper, []).append(_sched)
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +490,10 @@ class MatchupAdvisor:
         excluded = False
         exclude_reason: Optional[str] = None
 
+        if team and team not in games:
+            # Sleeper codes (LAR) vs nflverse schedule codes (LA): without this a
+            # Rams player reads as on bye and is benched
+            team = next((c for c in SCHEDULE_CODES_FOR_TEAM.get(team, []) if c in games), team)
         game = games.get(team) if team else None
         opponent_def: Optional[str] = None
         if game is None:

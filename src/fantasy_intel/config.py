@@ -90,6 +90,10 @@ ROS_NEXT_WEEK_STATUS_AVAILABILITY: Dict[str, float] = {
 ROS_NO_PROJECTION_STATUSES = ("IR", "Out", "PUP", "Sus", "NA")
 ROS_SIMS = 300
 ROS_FA_CANDIDATES_PER_POS = 5
+# Model fallback (players Sleeper does not project) only for players with a game in
+# the last N completed weeks: Sleeper not projecting an idle player means he is not
+# expected to play, and his old per-game value would make him look like a pickup.
+ROS_FALLBACK_PLAYED_WITHIN_WEEKS = 2
 # Waiver-optimized baseline: before valuing a trade, each team makes its best free
 # drop->add swaps (a trade must not get credit for pickups available anyway).
 ROS_WAIVER_MAX_SWAPS = 3
