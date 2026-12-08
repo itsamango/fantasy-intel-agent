@@ -34,10 +34,13 @@ import numpy as np
 
 from fantasy_intel.analytics.market import perceived_value
 from fantasy_intel.analytics.standings import playoff_round_weeks
+from fantasy_intel.data.teams import TEAM_CODE_ALIASES, sleeper_team_code  # noqa: F401 (re-exported)
 from fantasy_intel.config import (
     ROS_AVAILABILITY_BY_POS,
     ROS_FA_CANDIDATES_PER_POS,
+    ROS_KICKOFF_STATS_GRACE_MINUTES,
     ROS_NEXT_WEEK_STATUS_AVAILABILITY,
+    ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY,
     ROS_NO_PROJECTION_STATUSES,
     ROS_SIMS,
     ROS_TITLE_VERDICT_MARGIN,
@@ -127,16 +130,6 @@ class LeagueShape:
         )
 
 
-# nflverse schedule team codes -> Sleeper team codes. Unmapped codes pass
-# through. Without this, every Rams player ("LA" vs "LAR") reads as on bye.
-TEAM_CODE_ALIASES = {"LA": "LAR", "WSH": "WAS", "JAC": "JAX", "OAK": "LV", "SD": "LAC", "STL": "LAR"}
-
-
-def sleeper_team_code(code: Any) -> Optional[str]:
-    if code is None:
-        return None
-    code = str(code).upper()
-    return TEAM_CODE_ALIASES.get(code, code)
 
 
 def teams_playing_from_schedule(schedule: Any, weeks: Sequence[int]) -> Dict[int, Set[str]]:
@@ -158,25 +151,73 @@ def teams_playing_from_schedule(schedule: Any, weeks: Sequence[int]) -> Dict[int
 SCHEDULE_TZ = "America/New_York"  # nflverse gameday/gametime are US Eastern
 
 
-def teams_kicked_off(schedule: Any, week: int, now: Optional[dt.datetime] = None) -> Set[str]:
-    """Sleeper team codes whose game in `week` has kicked off by `now` (default: current time).
-
-    Their players' points for that week are already banked (or lost): the ROS
-    engine must not count them again as if the game were still to be played."""
+def kickoff_times(schedule: Any, week: int) -> Dict[str, dt.datetime]:
+    """{Sleeper team code: scheduled kickoff (aware, US Eastern)} for `week`."""
     if schedule is None or getattr(schedule, "empty", True) or "gameday" not in schedule.columns:
-        return set()
+        return {}
     from zoneinfo import ZoneInfo
 
     tz = ZoneInfo(SCHEDULE_TZ)
-    now = now.astimezone(tz) if now is not None and now.tzinfo else (now.replace(tzinfo=tz) if now else dt.datetime.now(tz))
-    out: Set[str] = set()
+    out: Dict[str, dt.datetime] = {}
     for _, g in schedule[schedule["week"] == week].iterrows():
         try:
             kick = dt.datetime.strptime(f"{g['gameday']} {g.get('gametime') or '13:00'}", "%Y-%m-%d %H:%M")
         except (TypeError, ValueError):
             continue
-        if kick.replace(tzinfo=tz) <= now:
-            out.update({sleeper_team_code(g["home_team"]), sleeper_team_code(g["away_team"])})
+        for team in (g["home_team"], g["away_team"]):
+            out[sleeper_team_code(team)] = kick.replace(tzinfo=tz)
+    return out
+
+
+def _now_eastern(now: Optional[dt.datetime]) -> dt.datetime:
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(SCHEDULE_TZ)
+    if now is None:
+        return dt.datetime.now(tz)
+    return now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
+
+
+def teams_kicked_off(schedule: Any, week: int, now: Optional[dt.datetime] = None) -> Set[str]:
+    """Sleeper team codes whose game in `week` has kicked off by `now` (default: current time).
+
+    Their players' points for that week are already banked (or lost): the ROS
+    engine must not count them again as if the game were still to be played."""
+    now = _now_eastern(now)
+    return {team for team, kick in kickoff_times(schedule, week).items() if kick <= now}
+
+
+def live_stat_teams(week_stats: Iterable[Mapping[str, Any]]) -> Set[str]:
+    """Teams (and their opponents) with any player stat line in Sleeper's live week stats."""
+    out: Set[str] = set()
+    for rec in week_stats or []:
+        st = rec.get("stats") or {}
+        if not any(float(st.get(k) or 0) > 0 for k in ("off_snp", "pass_att", "rush_att", "rec_tgt", "gp")):
+            continue
+        for key in ("team", "opponent"):
+            if rec.get(key):
+                out.add(sleeper_team_code(rec[key]))
+    return out
+
+
+def reconcile_kicked_off(
+    schedule: Any,
+    week: int,
+    live_teams: Set[str],
+    now: Optional[dt.datetime] = None,
+    grace: dt.timedelta = dt.timedelta(minutes=ROS_KICKOFF_STATS_GRACE_MINUTES),
+) -> Set[str]:
+    """Kicked-off teams when the schedule may be stale (a flexed game keeps its old time).
+
+    A team with live stats has kicked off whatever the schedule says (game moved
+    earlier). A team the schedule says kicked off more than `grace` ago with no live
+    stats was moved later (e.g. flexed from 13:00 to Sunday night) and is not counted
+    as played. Within `grace` the schedule is trusted, since stats lag kickoff."""
+    now = _now_eastern(now)
+    out = set(live_teams)
+    for team, kick in kickoff_times(schedule, week).items():
+        if kick <= now and (team in live_teams or now - kick < grace):
+            out.add(team)
     return out
 
 
@@ -255,14 +296,16 @@ def build_outlooks(
 
     Projection: Sleeper's weekly projection (out-of-sample on 2026 wks 5-10 it
     beat our model: MAE 5.02 vs 5.47, corr 0.633 vs 0.548, and blending did not
-    help), scored with the league's scoring_settings when given. Players Sleeper
-    does not project fall back to our proj_ppg unless they carry an IR/Out-type
-    tag (no projection then means not expected back).
+    help), scored with the league's scoring_settings when given. A player in
+    Sleeper's payload for a week with no scored stat is projected 0 that week.
+    Players absent from the payload fall back to our proj_ppg unless they carry
+    an IR/Out-type tag (no projection then means not expected back).
     Byes (team absent from the schedule) are 0. In the first (current) week,
     players on teams in `kicked_off` are 0 with source "played": their points
     are already banked and are added separately from live scores.
     Availability: ROS_AVAILABILITY_BY_POS base rate; the first remaining week
-    uses ROS_NEXT_WEEK_STATUS_AVAILABILITY for tagged players.
+    uses ROS_NEXT_WEEK_STATUS_AVAILABILITY for tagged players and
+    ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY for untagged ones.
     """
     fallback_ppg = fallback_ppg or {}
     kicked_off = kicked_off or set()
@@ -288,9 +331,14 @@ def build_outlooks(
             if w == first_week and team in kicked_off:
                 weekly[w], avail[w], source[w] = 0.0, 0.0, "played"
                 continue
-            pts = projection_points(
-                (projections_by_week.get(w) or {}).get(pid) or {}, scoring, pos, scoring_settings
-            )
+            week_proj = projections_by_week.get(w) or {}
+            pts = projection_points(week_proj.get(pid) or {}, scoring, pos, scoring_settings)
+            if pts is None and pid in week_proj:
+                # Listed by Sleeper with no scored stat (e.g. only ADP / return-yard
+                # keys): Sleeper expects no offensive snaps. A model fallback here
+                # projected a 4th-string QB at 16.8.
+                weekly[w], avail[w], source[w] = 0.0, base, "sleeper"
+                continue
             if pts is None:
                 if status in ROS_NO_PROJECTION_STATUSES:
                     weekly[w], avail[w], source[w] = 0.0, 0.0, "injured"
@@ -299,8 +347,11 @@ def build_outlooks(
             else:
                 src = "sleeper"
             p = base
-            if w == first_week and status in ROS_NEXT_WEEK_STATUS_AVAILABILITY:
-                p = ROS_NEXT_WEEK_STATUS_AVAILABILITY[status]
+            if w == first_week:
+                if status in ROS_NEXT_WEEK_STATUS_AVAILABILITY:
+                    p = ROS_NEXT_WEEK_STATUS_AVAILABILITY[status]
+                elif not status:
+                    p = ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY.get(pos, base)
             weekly[w], avail[w], source[w] = max(0.0, pts), p, src
         out[pid] = PlayerOutlook(
             player_id=pid,

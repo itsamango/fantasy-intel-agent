@@ -615,11 +615,12 @@ def _impute_unmatched_red_zone(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def add_projection_distributions(df: pd.DataFrame) -> pd.DataFrame:
+def add_projection_distributions(df: pd.DataFrame, scoring: str = SCORING_PPR) -> pd.DataFrame:
     """Adds weekly floor / median / ceiling projections (P15 / P50 / P85).
 
     Fits a zero-bounded log-normal to each player's rolling 3-week xFP (mu) and
-    trailing weekly fantasy point standard deviation (sigma, defaulted to
+    trailing weekly fantasy point standard deviation in the league's `scoring`
+    (same units as mu; sigma defaulted to
     0.42 * mu when fewer than 3 weekly samples exist or the std is NaN/0).
     Players with mu <= 0 (bench/zeros) are floored at 0.
     """
@@ -635,7 +636,8 @@ def add_projection_distributions(df: pd.DataFrame) -> pd.DataFrame:
         df = _sort_chronologically(df)
         grouped = df.groupby([_player_group_key(df), "season"], sort=False)
         if "fantasy_points_ppr" in df.columns:
-            trailing_std = grouped["fantasy_points_ppr"].transform(
+            points = _actual_points(df, scoring)
+            trailing_std = points.groupby([df[_player_group_key(df)], df["season"]], sort=False).transform(
                 lambda x: x.rolling(3, min_periods=1).std()
             )
             n_samples = grouped.cumcount() + 1

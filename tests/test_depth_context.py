@@ -278,3 +278,22 @@ def test_practice_squad_candidate_gets_muted_narrative():
     assert "ELEVATED" not in ctx["summary"]
     assert "practice-squad" in ctx["summary"]
     assert ctx["sidelined_ahead"] == []
+
+
+def test_rams_nflverse_la_rows_match_sleeper_lar_players():
+    """nflverse codes the Rams LA, Sleeper LAR: Rams rows are the same team, not stale."""
+    players = {
+        "1": {"full_name": "Rams Wr", "team": "LAR", "position": "WR", "injury_status": None},
+        "2": {"full_name": "Rams Te", "team": "LAR", "position": "TE", "depth_chart_order": 1, "injury_status": None},
+    }
+    depth_df = pd.DataFrame([
+        {"season": 2026, "club_code": "LA", "week": 6, "formation": "Offense", "position": "WR", "depth_position": "WR", "depth_team": 2, "full_name": "Rams Wr"},
+    ])
+    injuries = pd.DataFrame([
+        {"season": 2026, "team": "LA", "week": 6, "position": "TE", "full_name": "Rams Te", "report_primary_injury": "Knee", "report_status": "Doubtful"},
+    ])
+    loader = _StubNFLverseLoader(depth_df=depth_df, injuries_df=injuries)
+    mgr = DepthChartManager(sleeper_client=_StubSleeper(players, week=6), season=2026, loader=loader)
+    mgr.get_player_elevation_context("Rams Wr")
+    assert mgr.find_player("Rams Wr")["depth_order"] == 2
+    assert mgr.find_player("Rams Te")["injury_status"] == "Doubtful"

@@ -7,6 +7,7 @@ import pandas as pd
 
 from fantasy_intel.data.sleeper import SleeperClient
 from fantasy_intel.data.loader import clean_name
+from fantasy_intel.data.teams import sleeper_team_code
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ class DepthChartManager:
         for _, row in frame.iterrows():
             name = clean_name(row.get("full_name") or "")
             pos = row.get("position")
-            team = row.get("club_code")
+            team = sleeper_team_code(row.get("club_code"))  # nflverse LA -> Sleeper LAR
             if not name or not team or pos not in OFFENSIVE_POSITIONS:
                 continue
             try:
@@ -234,7 +235,7 @@ class DepthChartManager:
         for _, row in frame.iterrows():
             name = clean_name(row.get("full_name") or "")
             pos = row.get("position")
-            team = row.get("team")
+            team = sleeper_team_code(row.get("team"))
             status = row.get("report_status")
             if not name or not team or pos not in OFFENSIVE_POSITIONS:
                 continue

@@ -21,6 +21,8 @@ from fantasy_intel.analytics.ros_value import (
     plan_waiver_moves,
     projection_points,
     season_means,
+    live_stat_teams,
+    reconcile_kicked_off,
     teams_kicked_off,
     title_verdict,
 )
@@ -408,16 +410,113 @@ def test_paired_standard_error_from_common_random_numbers():
 
 def test_model_fallback_skips_players_who_stopped_playing():
     """A player with no recent game (cut, inactive, buried) must not keep his old
-    per-game value as a projection: that made idle backs look like top pickups."""
+    per-game value as a projection: that made idle backs look like top pickups.
+    Recency counts the team's games, so a bye does not cut a starter."""
     from types import SimpleNamespace
 
     adv = FantasyAdvisor.__new__(FantasyAdvisor)
     adv._waiver_engine = SimpleNamespace(df=pd.DataFrame([
-        {"player_id": "active", "season": 2026, "week": 12, "proj_ppg": 9.0},
-        {"player_id": "lastwk", "season": 2026, "week": 11, "proj_ppg": 7.0},
-        {"player_id": "idle", "season": 2026, "week": 8, "proj_ppg": 14.0},
-        {"player_id": "old", "season": 2025, "week": 17, "proj_ppg": 15.0},
+        {"player_id": "active", "recent_team": "KC", "season": 2026, "week": 12, "proj_ppg": 9.0},
+        {"player_id": "kcmate", "recent_team": "KC", "season": 2026, "week": 11, "proj_ppg": 1.0},
+        {"player_id": "kcmate", "recent_team": "KC", "season": 2026, "week": 10, "proj_ppg": 1.0},
+        {"player_id": "missed1", "recent_team": "KC", "season": 2026, "week": 11, "proj_ppg": 7.0},
+        {"player_id": "idle", "recent_team": "KC", "season": 2026, "week": 10, "proj_ppg": 14.0},
+        # BUF on bye in week 11: a starter who then missed week 12 played in one of
+        # BUF's last 2 games (12, 10); a calendar-week rule would cut him
+        {"player_id": "bufmate", "recent_team": "BUF", "season": 2026, "week": 12, "proj_ppg": 1.0},
+        {"player_id": "byeplus1", "recent_team": "BUF", "season": 2026, "week": 10, "proj_ppg": 12.0},
+        {"player_id": "old", "recent_team": "KC", "season": 2025, "week": 17, "proj_ppg": 15.0},
     ]))
     adv._resolve_sleeper_ids = lambda ids: list(ids)
-    assert adv._latest_sleeper_xfp("proj_ppg", played_within_weeks=2) == {"active": 9.0, "lastwk": 7.0}
-    assert set(adv._latest_sleeper_xfp("proj_ppg")) == {"active", "lastwk", "idle", "old"}
+    got = adv._latest_sleeper_xfp("proj_ppg")
+    assert {k: got[k] for k in ("active", "missed1", "byeplus1")} == {"active": 9.0, "missed1": 7.0, "byeplus1": 12.0}
+    assert "idle" not in got and "old" not in got
+    assert set(adv._latest_sleeper_xfp("proj_ppg", played_within_games=None)) >= {"idle", "old"}
+    # the same rule applies to the matchup metrics frame
+    adv.loader = SimpleNamespace(get_player_ids=lambda: pd.DataFrame())
+    adv.data_source = None
+    frame = adv._latest_metrics_frame(adv._waiver_engine.df)
+    assert "idle" not in set(frame["player_id"]) and "byeplus1" in set(frame["player_id"])
+
+
+class _FallbackSleeper(_FakeSleeper):
+    """Adds two players Sleeper does not project: one active, one idle for weeks."""
+
+    def get_all_players(self):
+        db = super().get_all_players()
+        db["wx"] = {"full_name": "WX", "position": "WR", "team": "KC"}
+        db["wy"] = {"full_name": "WY", "position": "WR", "team": "KC"}
+        return db
+
+    def get_week_projections(self, season, week):
+        proj = super().get_week_projections(season, week)
+        return {p: v for p, v in proj.items() if p not in ("wx", "wy")}
+
+
+def _fallback_advisor(source=None):
+    from types import SimpleNamespace
+
+    adv = FantasyAdvisor(data_loader=_FakeLoader(), sleeper_client=_FallbackSleeper())
+    adv._ensure_engines = lambda *a, **k: None
+    adv.data_source = source
+    adv._waiver_engine = SimpleNamespace(df=pd.DataFrame([
+        {"player_id": "wx", "recent_team": "KC", "season": 2026, "week": 11, "proj_ppg": 8.0},
+        {"player_id": "wy", "recent_team": "KC", "season": 2026, "week": 7, "proj_ppg": 15.0},
+        {"player_id": "wc", "recent_team": "KC", "season": 2026, "week": 10, "proj_ppg": 9.0},
+    ]))
+    adv._resolve_sleeper_ids = lambda ids: list(ids)
+    return adv
+
+
+def test_ros_context_model_fallback_only_for_recently_active_players():
+    """End to end through build_ros_context: the idle unprojected player is not a
+    free-agent candidate; the active one is projected from the model."""
+    ctx = _fallback_advisor().build_ros_context(league_id="L", username="me", n_sims=20)
+    outlooks = ctx["valuator"].outlooks
+    assert outlooks["wx"].weekly[13] == pytest.approx(8.0) and outlooks["wx"].source[13] == "model"
+    assert "wy" not in outlooks
+    assert "wy" not in {fa for fa in ctx["free_agents"]}
+
+
+def test_ros_context_no_model_fallback_from_season_totals():
+    ctx = _fallback_advisor(source="sleeper_season").build_ros_context(league_id="L", username="me", n_sims=20)
+    assert "wx" not in ctx["valuator"].outlooks and "wy" not in ctx["valuator"].outlooks
+    assert any("season totals only" in n for n in ctx["notes"])
+
+
+def test_stale_schedule_kickoffs_reconciled_with_live_stats():
+    """Cached schedule says KC@DEN kicked off at 13:00, but the NFL flexed it to Sunday
+    night (no live stats 3 hours later); BUF@MIA was moved earlier and has stats."""
+    sched = pd.DataFrame([
+        {"week": 14, "gameday": "2026-12-13", "gametime": "13:00", "home_team": "KC", "away_team": "DEN"},
+        {"week": 14, "gameday": "2026-12-13", "gametime": "20:20", "home_team": "BUF", "away_team": "MIA"},
+        {"week": 14, "gameday": "2026-12-13", "gametime": "15:30", "home_team": "LA", "away_team": "SF"},
+    ])
+    now = dt.datetime(2026, 12, 13, 16, 0)
+    live = live_stat_teams([
+        {"team": "BUF", "opponent": "MIA", "stats": {"off_snp": 20}},
+        {"team": "SF", "opponent": "LA", "stats": {}},           # no stat yet
+    ])
+    assert live == {"BUF", "MIA"}
+    assert teams_kicked_off(sched, 14, now) == {"KC", "DEN", "LAR", "SF"}
+    # LAR/SF kicked off 30 min ago with no stats yet: still trusted (stats lag kickoff)
+    assert reconcile_kicked_off(sched, 14, live, now) == {"BUF", "MIA", "LAR", "SF"}
+
+
+def test_ros_context_cross_checks_kickoffs_when_schedule_is_stale():
+    class StaleLoader(_FakeLoader):
+        def get_schedules(self, seasons):
+            df = super().get_schedules(seasons)
+            df.attrs["stale_since"] = {2026: "2026-11-23"}
+            return df
+
+    class NoLiveStats(_FakeSleeper):
+        def get_week_stats(self, season, week, ttl_hours=None):
+            return []  # KC@DEN "kicked off" per the cached schedule, but nobody has played
+
+    adv = FantasyAdvisor(data_loader=StaleLoader(), sleeper_client=NoLiveStats())
+    ctx = adv.build_ros_context(league_id="L", username="me", n_sims=20, use_model_fallback=False)
+    qa = ctx["valuator"].outlooks["qa"]
+    assert qa.source[12] == "sleeper" and qa.weekly[12] > 0
+    assert any("cross-checked" in n for n in ctx["notes"])
+    assert any("cached copy from 2026-11-23" in n for n in ctx["notes"])

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 
-from fantasy_intel.analytics.ros_value import TEAM_CODE_ALIASES
+from fantasy_intel.data.teams import TEAM_CODE_ALIASES
 from fantasy_intel.config import MATCHUP_POSTURE_MARGIN, WIND_PENALTY_THRESHOLD_MPH
 
 # Sleeper team code -> nflverse schedule codes it may appear as (LAR -> LA, ...)
@@ -172,7 +172,7 @@ class MatchupAdvisor:
         receiving_air_yards / targets when both exist
     - schedules_df: games for the target week with home_team / away_team,
       home_itt / away_itt (positive spread = home favored), roof, wind
-      (post-game values only), game_datetime (stadium-local)
+      (post-game values only), game_datetime (naive US Eastern, as nflverse gives it)
     - def_epa_df: either the raw weekly PBP defense frame (defteam / season /
       week / def_pass_epa_allowed / def_pass_attempts / def_rush_epa_allowed /
       def_rush_attempts) or the aggregated output of compute_defensive_epa_rates
@@ -180,6 +180,12 @@ class MatchupAdvisor:
       None; defaults to fantasy_intel.data.weather.get_game_wind_forecast
     - roster_positions: league slot list (QB/RB/WR/TE/FLEX/SUPER_FLEX/K/DEF);
       may also arrive via matchup_overview["roster_positions"]
+    - sleeper_projections: {sleeper player id: this week's Sleeper projection in
+      league scoring}. When present it is the median (Sleeper beat the model out
+      of sample: MAE 5.02 vs 5.47); the model supplies only the floor/ceiling
+      spread. Vegas and defense multipliers are not applied on top, since
+      Sleeper's number already prices them in. 0 for a player Sleeper lists
+      with nothing projected.
     """
 
     def __init__(
@@ -190,8 +196,10 @@ class MatchupAdvisor:
         def_epa_df: Optional[pd.DataFrame] = None,
         weather_fn: Optional[Callable[[str, Any], Optional[float]]] = None,
         roster_positions: Optional[List[str]] = None,
+        sleeper_projections: Optional[Dict[str, float]] = None,
     ):
         self.stats = weekly_stats_df
+        self.sleeper_projections = {str(k): float(v) for k, v in (sleeper_projections or {}).items()}
         self.metrics_df = metrics_df
         self.schedules_df = schedules_df
         self.def_epa_df = def_epa_df
@@ -201,6 +209,7 @@ class MatchupAdvisor:
             weather_fn = get_game_wind_forecast
         self.weather_fn = weather_fn
         self.roster_positions = list(roster_positions) if roster_positions else None
+        self.data_notes: List[str] = []  # data-quality caveats surfaced in strategy_notes
         self._metrics_by_id: Dict[str, pd.Series] = {}
         self._metrics_by_name: Dict[str, pd.Series] = {}
         self._index_metrics(metrics_df)
@@ -379,6 +388,11 @@ class MatchupAdvisor:
             strategy_notes.append(f"Lineup optimizer: {opt_diag['fallback_reason']}.")
         for shortfall in opt_diag.get("shortfalls", []):
             strategy_notes.append(f"Lineup slot shortfall: {shortfall}.")
+        if self.sleeper_projections:
+            strategy_notes.append(
+                "Medians are Sleeper's weekly projections in league scoring; the model sets the floor/ceiling spread."
+            )
+        strategy_notes.extend(self.data_notes)
 
         return {
             "week": week,
@@ -406,6 +420,7 @@ class MatchupAdvisor:
                     "median": p["median"],
                     "ceiling": p["ceiling"],
                     "multiplier": p["multiplier"],
+                    "projection_source": p["projection_source"],
                     "notes": p["notes"],
                 }
                 for p in projections
@@ -485,16 +500,25 @@ class MatchupAdvisor:
 
         p15, p50, p85 = self._base_percentiles(metrics)
         notes: List[str] = []
+        sleeper_pts = self.sleeper_projections.get(str(player.get("player_id")))
+        source = "model" if metrics is not None else "none"
+        if sleeper_pts is not None:
+            lo, hi = (min(p15 / p50, 1.0), max(p85 / p50, 1.0)) if p50 > 0 else (0.75, 1.25)
+            p50 = max(sleeper_pts, 0.0)
+            p15, p85 = lo * p50, hi * p50
+            source = "sleeper"
+            notes.append(f"Sleeper projection {p50:.1f} (league scoring; Vegas/matchup priced in)")
         catalysts: List[Tuple[str, str]] = []
         multiplier = 1.0
         excluded = False
         exclude_reason: Optional[str] = None
 
+        # Sleeper codes (LAR) vs nflverse schedule codes (LA): without this a Rams
+        # player reads as on bye and is benched. `team` stays the Sleeper code for output.
+        sched_team = team
         if team and team not in games:
-            # Sleeper codes (LAR) vs nflverse schedule codes (LA): without this a
-            # Rams player reads as on bye and is benched
-            team = next((c for c in SCHEDULE_CODES_FOR_TEAM.get(team, []) if c in games), team)
-        game = games.get(team) if team else None
+            sched_team = next((c for c in SCHEDULE_CODES_FOR_TEAM.get(team, []) if c in games), team)
+        game = games.get(sched_team) if sched_team else None
         opponent_def: Optional[str] = None
         if game is None:
             if games and team and team != "FA":
@@ -505,8 +529,8 @@ class MatchupAdvisor:
         else:
             home = str(game.get("home_team") or "").upper()
             away = str(game.get("away_team") or "").upper()
-            team_itt = self._to_float(game.get("home_itt") if team == home else game.get("away_itt"))
-            if team_itt is not None:
+            team_itt = self._to_float(game.get("home_itt") if sched_team == home else game.get("away_itt"))
+            if team_itt is not None and source != "sleeper":
                 itt_mult = (team_itt / LEAGUE_AVG_TEAM_TOTAL) ** ITT_EXPONENT
                 multiplier *= itt_mult
                 if itt_mult > 1.01:
@@ -514,7 +538,7 @@ class MatchupAdvisor:
                 elif itt_mult < 0.99:
                     catalysts.append(("penalty", f"low implied team total ({team_itt:.1f})"))
                 notes.append(f"vegas ITT {team_itt:.1f} (x{itt_mult:.2f})")
-            opponent_def = away if team == home else home
+            opponent_def = away if sched_team == home else home
 
             roof = str(game.get("roof") or "").lower()
             if roof in OUTDOOR_ROOFS:
@@ -535,7 +559,7 @@ class MatchupAdvisor:
                         catalysts.append(("boost", f"wind game ({wind:.0f} mph) favors rushing volume"))
                         notes.append(f"high wind ({wind:.0f} mph): rushing volume boost (x{WIND_RB_MULTIPLIER})")
 
-        if opponent_def and def_ranks:
+        if opponent_def and def_ranks and source != "sleeper":
             pass_rank = def_ranks["pass"].get(opponent_def)
             if pass_rank and pass_rank[0] <= DEF_FUNNEL_TOP_N and position in ("QB", "WR", "TE"):
                 multiplier *= DEF_FUNNEL_MULTIPLIER
@@ -561,6 +585,11 @@ class MatchupAdvisor:
         floor = p15 * multiplier
         median = p50 * multiplier * injury_mult
         ceiling = p85 * multiplier * injury_mult
+        if excluded:
+            # Bye / Out / IR / Doubtful: scores nothing this week. Keeping the healthy
+            # projection made benching him look like a loss (negative projected_gain)
+            # and could send an active starter to the bench ahead of him.
+            floor = median = ceiling = 0.0
 
         if excluded:
             status = f"OUT ({exclude_reason})" if exclude_reason == "bye" else injury
@@ -581,6 +610,7 @@ class MatchupAdvisor:
             "median": round(median, 2),
             "ceiling": round(ceiling, 2),
             "multiplier": round(multiplier * injury_mult, 3),
+            "projection_source": source,
             "notes": notes,
             "catalysts": catalysts,
             "excluded": excluded,
@@ -703,7 +733,9 @@ class MatchupAdvisor:
         player_vars: Dict[int, List[int]] = {}
         slot_vars: Dict[str, List[int]] = {slot: [] for slot, _ in slot_counts}
         for v, (i, slot) in enumerate(var_index):
-            c[v] = -float(pool[i]["y"])
+            # tiny bonus per filled slot: a 0-point player still beats an empty slot,
+            # and a dedicated slot is filled before a flex one (clear shortfall report)
+            c[v] = -(float(pool[i]["y"]) + (1e-6 if "FLEX" in slot else 2e-6))
             player_vars.setdefault(i, []).append(v)
             slot_vars[slot].append(v)
 
@@ -717,19 +749,17 @@ class MatchupAdvisor:
             lb.append(-np.inf)
             ub.append(1.0)
 
-        shortfalls: List[str] = []
+        # Each slot holds at most its count. Equality per slot (min(count, eligible))
+        # was infeasible when a short position's players were also FLEX-eligible.
         for slot, count in slot_counts:
             eligible_vars = slot_vars[slot]
-            effective = min(count, len(eligible_vars))
-            if effective < count:
-                shortfalls.append(f"{slot}: only {len(eligible_vars)} eligible player(s) for {count} required")
-                if effective == 0:
-                    continue
+            if not eligible_vars:
+                continue
             row = np.zeros(n)
             row[eligible_vars] = 1.0
             rows.append(row)
-            lb.append(float(effective))
-            ub.append(float(effective))
+            lb.append(0.0)
+            ub.append(float(count))
 
         try:
             res = milp(
@@ -740,11 +770,17 @@ class MatchupAdvisor:
             )
         except Exception as e:
             logger.warning(f"ILP lineup optimization failed: {e}")
-            return None, shortfalls
+            return None, []
         if res is None or res.status != 0 or res.x is None:
-            return None, shortfalls
-        selected = [pool[i] for v, (i, _) in enumerate(var_index) if res.x[v] > 0.5]
-        return selected, shortfalls
+            return None, []
+        chosen = [(i, slot) for v, (i, slot) in enumerate(var_index) if res.x[v] > 0.5]
+        filled = Counter(slot for _, slot in chosen)
+        shortfalls = [
+            f"{slot}: only {filled.get(slot, 0)} eligible player(s) for {count} required"
+            for slot, count in slot_counts
+            if filled.get(slot, 0) < count
+        ]
+        return [pool[i] for i, _ in chosen], shortfalls
 
     def _greedy_lineup(
         self, pool: List[Dict[str, Any]], slot_counts: List[Tuple[str, int]]

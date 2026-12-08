@@ -77,23 +77,41 @@ ROS_AVAILABILITY_BY_POS: Dict[str, float] = {
     "WR": 0.911,
     "TE": 0.885,
 }
-# Next-week availability by current injury tag (later weeks use the base rate,
-# or 0 while Sleeper publishes no projection for an IR/Out player).
+# Current-week availability by injury tag (later weeks use the base rate, or 0
+# while Sleeper publishes no projection for an IR/Out player). Measured on
+# 2024-2026 regulars (>= 50% snaps in the prior game) against the final nflverse
+# injury report for the next game: Questionable played 72.8% (n=316), Doubtful
+# 0 of 34, no designation 98.3% (n=7483, by position below).
 ROS_NEXT_WEEK_STATUS_AVAILABILITY: Dict[str, float] = {
-    "Questionable": 0.80,
-    "Doubtful": 0.25,
+    "Questionable": 0.73,
+    "Doubtful": 0.05,
     "Out": 0.0,
     "IR": 0.0,
     "PUP": 0.0,
     "Sus": 0.0,
 }
+# Current week, no injury tag. The season-long base rate above folds in players who
+# get hurt or tagged during the week; once a player is untagged this close to the
+# game, a miss is rare. QB is lowest because of benchings. Caveat: run early in the
+# week, "untagged" includes some players tagged later, so this is an upper bound.
+ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY: Dict[str, float] = {
+    "QB": 0.955,
+    "RB": 0.995,
+    "WR": 0.984,
+    "TE": 0.996,
+}
 ROS_NO_PROJECTION_STATUSES = ("IR", "Out", "PUP", "Sus", "NA")
 ROS_SIMS = 300
 ROS_FA_CANDIDATES_PER_POS = 5
-# Model fallback (players Sleeper does not project) only for players with a game in
-# the last N completed weeks: Sleeper not projecting an idle player means he is not
-# expected to play, and his old per-game value would make him look like a pickup.
-ROS_FALLBACK_PLAYED_WITHIN_WEEKS = 2
+# "Latest per-game value" lookups (model projection fallback, matchup metrics, FAAB
+# baselines, hot/cold tags) only for players who played in one of their team's last N
+# games. Team games, not calendar weeks, so a bye does not cut a starter. Sleeper not
+# projecting an idle player means he is not expected to play, and his old per-game
+# value would make him look like a pickup.
+RECENT_PLAYED_WITHIN_TEAM_GAMES = 2
+# Stale (cached) schedule: a game the schedule says kicked off this long ago with no
+# Sleeper live stats is treated as moved later (flexed), not as played.
+ROS_KICKOFF_STATS_GRACE_MINUTES = 60
 # Waiver-optimized baseline: before valuing a trade, each team makes its best free
 # drop->add swaps (a trade must not get credit for pickups available anyway).
 ROS_WAIVER_MAX_SWAPS = 3

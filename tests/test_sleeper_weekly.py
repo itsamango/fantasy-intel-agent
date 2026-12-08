@@ -242,3 +242,51 @@ def test_schedule_fetch_failure_falls_back_to_stale_cache(monkeypatch, tmp_path)
     assert out[["week", "home_team", "away_team"]].to_dict("records") == [
         {"week": 13, "home_team": "KC", "away_team": "DEN"}
     ]
+
+
+def _stale_cache(tmp_path, rows):
+    import os
+
+    cache_file = tmp_path / "schedules_2026.parquet"
+    pd.DataFrame(rows).to_parquet(cache_file, index=False)
+    os.utime(cache_file, (0, 0))  # far past any TTL
+    return cache_file
+
+
+def test_schedule_fallback_is_flagged_stale_and_fetched_once(monkeypatch, tmp_path):
+    import fantasy_intel.data.loader as loader_mod
+    from fantasy_intel.agent.advisor import stale_schedule_notes
+
+    _stale_cache(tmp_path, [
+        {"season": 2026, "week": 13, "game_type": "REG", "home_team": "KC", "away_team": "DEN",
+         "total_line": None, "spread_line": None},
+        {"season": 2026, "week": 19, "game_type": "WC", "home_team": "KC", "away_team": "BUF",
+         "total_line": 48.0, "spread_line": 3.0},
+    ])
+    calls = []
+
+    def boom(seasons):
+        calls.append(seasons)
+        raise OSError("HTTP Error 404: Not Found")
+
+    monkeypatch.setattr(loader_mod.nfl, "import_schedules", boom)
+    loader = DataLoader(cache_dir=tmp_path)
+    out = loader.get_schedules([2026])
+    loader.get_schedules([2026])
+    assert len(calls) == 1                              # memoized: one failed fetch per loader
+    assert out["game_type"].tolist() == ["REG"]         # REG filter applies to the cached copy
+    assert list(out.attrs["stale_since"]) == [2026]
+    notes = stale_schedule_notes(out, 2026, 13)
+    assert any("cached copy" in n for n in notes)
+    assert any("No Vegas lines for week 13" in n for n in notes)
+
+
+def test_empty_schedule_fetch_does_not_overwrite_cache(monkeypatch, tmp_path):
+    import fantasy_intel.data.loader as loader_mod
+
+    cache_file = _stale_cache(tmp_path, [{"season": 2026, "week": 13, "game_type": "REG",
+                                          "home_team": "KC", "away_team": "DEN"}])
+    monkeypatch.setattr(loader_mod.nfl, "import_schedules", lambda seasons: pd.DataFrame())
+    out = DataLoader(cache_dir=tmp_path).get_schedules([2026])
+    assert len(pd.read_parquet(cache_file)) == 1        # cache kept
+    assert out[["week", "home_team"]].to_dict("records") == [{"week": 13, "home_team": "KC"}]

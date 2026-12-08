@@ -36,6 +36,9 @@ from fantasy_intel.analytics.ros_value import (
     RosValuator,
     build_outlooks,
     evaluate_trade,
+    live_stat_teams,
+    projection_points,
+    reconcile_kicked_off,
     teams_kicked_off,
     teams_playing_from_schedule,
     top_free_agents,
@@ -45,7 +48,7 @@ from fantasy_intel.config import (
     MARKET_PLAUSIBLE_LINEUP_MIN,
     MARKET_TRADEABLE_MIN_VALUE,
     ROS_FA_CANDIDATES_PER_POS,
-    ROS_FALLBACK_PLAYED_WITHIN_WEEKS,
+    RECENT_PLAYED_WITHIN_TEAM_GAMES,
     ROS_WAIVER_MAX_SWAPS,
     FPOE_HISTORY_SEASONS,
     ROS_SIMS,
@@ -56,6 +59,54 @@ from fantasy_intel.news.scraper import NewsCollector
 from fantasy_intel.news.parser import NewsContextParser
 
 logger = logging.getLogger(__name__)
+
+
+def played_recently(df: pd.DataFrame, latest: pd.DataFrame, n_games: int) -> pd.Series:
+    """Mask over `latest` (one row per player): True when the player's latest game is
+    one of his team's last `n_games` games in the current season.
+
+    A team's games are the weeks in which it has any player row, so byes are skipped
+    and a player is never cut for his team's off week."""
+    season_col = "season" if "season" in df.columns else None
+    cur = df[df[season_col] == df[season_col].max()] if season_col else df
+    team_col = next((c for c in ("recent_team", "team") if c in df.columns), None)
+    in_season = latest[season_col] == df[season_col].max() if season_col else pd.Series(True, index=latest.index)
+    if team_col is None:
+        # No team column: fall back to the league's last N weeks with games
+        weeks = sorted(cur["week"].dropna().unique(), reverse=True)
+        cutoff = weeks[min(n_games, len(weeks)) - 1] if weeks else 0
+        return in_season & (latest["week"] >= cutoff)
+    team_weeks = {
+        team: sorted(w.dropna().unique(), reverse=True)
+        for team, w in cur.groupby(team_col)["week"]
+    }
+
+    def cutoff(team: Any) -> float:
+        weeks = team_weeks.get(team)
+        if not weeks:
+            return float("inf")
+        return weeks[min(n_games, len(weeks)) - 1]
+
+    cutoffs = latest[team_col].map(cutoff).astype(float)
+    return in_season & (latest["week"].astype(float) >= cutoffs)
+
+
+def stale_schedule_notes(schedule: Optional[pd.DataFrame], season: int, week: Optional[int] = None) -> List[str]:
+    """Caveats when the schedule came from an expired cache or lacks Vegas lines."""
+    if schedule is None:
+        return []
+    notes: List[str] = []
+    since = (schedule.attrs.get("stale_since") or {}).get(season)
+    if since:
+        notes.append(
+            f"NFL schedule refresh failed; using the cached copy from {since}. Vegas lines and "
+            "kickoff times changed since then (flexed games) are not reflected."
+        )
+    if week is not None and not schedule.empty and {"week", "total_line"}.issubset(schedule.columns):
+        lines = schedule.loc[schedule["week"] == week, "total_line"]
+        if not lines.empty and lines.isna().all():
+            notes.append(f"No Vegas lines for week {week} in the schedule; implied-total adjustments are skipped.")
+    return notes
 
 
 class FantasyAdvisor:
@@ -75,6 +126,7 @@ class FantasyAdvisor:
         self._loaded_seasons: List[int] = []
         self._loaded_scoring: Optional[str] = None
         self.data_through_week: Optional[int] = None
+        self.data_source: Optional[str] = None
         self._fpoe_history_cache: Dict[int, Optional[pd.DataFrame]] = {}
         self.market = FantasyCalcClient()
         self._market_cache: Dict[Any, Dict[str, Dict[str, Any]]] = {}
@@ -108,6 +160,7 @@ class FantasyAdvisor:
                 if dataset is not None
                 else None
             )
+            self.data_source = dataset.attrs.get("source") if dataset is not None else None
 
             # Enrich with PBP opportunity features so trajectories carry
             # hvt / unrealized_air_yards / situational xFP (rolling_xfp_3w)
@@ -191,28 +244,40 @@ class FantasyAdvisor:
             return normalized
         return normalized.map(gsis_to_sleeper)
 
-    def _latest_sleeper_xfp(self, col: str = "rolling_xfp_3w", played_within_weeks: Optional[int] = None) -> Dict[str, float]:
-        """Latest-week value of `col` (rolling 3-week xFP by default) per player, keyed by Sleeper id.
+    def _latest_player_rows(
+        self, df: Optional[pd.DataFrame], played_within_games: Optional[int] = RECENT_PLAYED_WITHIN_TEAM_GAMES
+    ) -> pd.DataFrame:
+        """Each player's latest row, keeping only players who played in one of their
+        team's last `played_within_games` games (None: no recency rule).
 
-        played_within_weeks: only players with a game in the dataset's last N weeks
-        (same season). Without it, a player who stopped playing weeks ago keeps his
-        old per-game value."""
-        df = self._waiver_engine.df
-        if (
-            df is None
-            or df.empty
-            or col not in df.columns
-            or "week" not in df.columns
-        ):
-            return {}
+        Without the rule a player who stopped playing weeks ago (cut, inactive,
+        buried) keeps his old per-game value. Team games, not calendar weeks: a bye
+        does not count against a player. Season-totals frames carry no game weeks,
+        so the rule cannot be applied there and every player is kept."""
+        if df is None or df.empty or "week" not in df.columns:
+            return pd.DataFrame()
         key = "player_id" if "player_id" in df.columns else "player_display_name"
         sort_cols = [c for c in ("season", "week") if c in df.columns]
         latest = df.sort_values(sort_cols, kind="stable").groupby(key, sort=False).tail(1)
-        if played_within_weeks is not None:
-            if "season" in latest.columns:
-                latest = latest[latest["season"] == df["season"].max()]
-            last_week = int(df.loc[df["season"] == df["season"].max(), "week"].max()) if "season" in df.columns else int(df["week"].max())
-            latest = latest[latest["week"] > last_week - int(played_within_weeks)]
+        if played_within_games is None or self._season_totals_only(df):
+            return latest
+        return latest[played_recently(df, latest, int(played_within_games))]
+
+    def _season_totals_only(self, df: pd.DataFrame) -> bool:
+        return getattr(self, "data_source", None) == "sleeper_season" or df.attrs.get("source") == "sleeper_season"
+
+    def _latest_sleeper_xfp(
+        self, col: str = "rolling_xfp_3w", played_within_games: Optional[int] = RECENT_PLAYED_WITHIN_TEAM_GAMES
+    ) -> Dict[str, float]:
+        """Latest value of `col` (rolling 3-week xFP by default) per recently active
+        player, keyed by Sleeper id. See _latest_player_rows for the recency rule."""
+        df = self._waiver_engine.df
+        if df is None or df.empty or col not in df.columns:
+            return {}
+        latest = self._latest_player_rows(df, played_within_games)
+        if latest.empty:
+            return {}
+        key = "player_id" if "player_id" in latest.columns else "player_display_name"
         sleeper_ids = self._resolve_sleeper_ids(latest[key])
         return {
             str(sid): float(xfp)
@@ -638,10 +703,19 @@ class FantasyAdvisor:
         except Exception as e:
             schedule = None
             notes.append(f"Schedule unavailable ({e}); byes not modeled.")
+        notes.extend(stale_schedule_notes(schedule, season))
         teams_playing = teams_playing_from_schedule(schedule, shape.weeks)
 
         # Current week: games already kicked off are banked, not re-projected
         kicked = teams_kicked_off(schedule, start_week)
+        if schedule is not None and season in (schedule.attrs.get("stale_since") or {}):
+            # A cached schedule misses flexed kickoff times: cross-check with live stats
+            try:
+                live = live_stat_teams(self.sleeper.get_week_stats(season, start_week, ttl_hours=0.05))
+                kicked = reconcile_kicked_off(schedule, start_week, live)
+                notes.append(f"Week {start_week} kickoffs cross-checked against Sleeper live stats (schedule is a cached copy).")
+            except Exception as e:
+                notes.append(f"Could not cross-check week {start_week} kickoffs with live stats ({e}).")
         if schedule is None or getattr(schedule, "empty", True):
             notes.append(f"Schedule unavailable: week {start_week} games already played may be counted again.")
         locked_slots: Dict[str, str] = {}
@@ -671,7 +745,15 @@ class FantasyAdvisor:
         if use_model_fallback:
             try:
                 self._ensure_engines([season], scoring=scoring)
-                fallback = self._latest_sleeper_xfp("proj_ppg", played_within_weeks=ROS_FALLBACK_PLAYED_WITHIN_WEEKS)
+                if self.data_source == "sleeper_season":
+                    # Season totals carry no game weeks: an idle player cannot be told
+                    # from an active one, so no model projections at all
+                    notes.append(
+                        "Weekly stats unavailable (season totals only): players Sleeper does not "
+                        "project are not projected."
+                    )
+                else:
+                    fallback = self._latest_sleeper_xfp("proj_ppg")
             except Exception as e:
                 notes.append(f"Model projections unavailable for unprojected players ({e}).")
 
@@ -1104,6 +1186,7 @@ class FantasyAdvisor:
         overview["roster_positions"] = roster_positions
 
         metrics_df: Optional[pd.DataFrame] = None
+        data_notes: List[str] = []
         try:
             self._ensure_engines([season], scoring=scoring)
             dataset = self._waiver_engine.df
@@ -1115,6 +1198,7 @@ class FantasyAdvisor:
         schedules_df: Optional[pd.DataFrame] = None
         try:
             schedules = self.loader.get_schedules([season])
+            data_notes.extend(stale_schedule_notes(schedules, season, week))
             if not schedules.empty and week is not None and "week" in schedules.columns:
                 schedules = schedules[schedules["week"] == week]
             if not schedules.empty:
@@ -1131,25 +1215,49 @@ class FantasyAdvisor:
         except Exception:
             def_epa_df = None
 
-        if metrics_df is None and schedules_df is None and def_epa_df is None:
+        sleeper_proj = self._week_sleeper_projections(league_id, season, week, scoring)
+
+        if metrics_df is None and schedules_df is None and def_epa_df is None and not sleeper_proj:
             return self.matchup_advisor
 
-        return MatchupAdvisor(
+        advisor = MatchupAdvisor(
             metrics_df=metrics_df,
             schedules_df=schedules_df,
             def_epa_df=def_epa_df if def_epa_df is not None and not def_epa_df.empty else None,
             weather_fn=get_game_wind_forecast,
+            sleeper_projections=sleeper_proj,
         )
+        advisor.data_notes = data_notes
+        return advisor
+
+    def _week_sleeper_projections(
+        self, league_id: Optional[str], season: int, week: Optional[int], scoring: str
+    ) -> Dict[str, float]:
+        """{sleeper id: Sleeper's projection for `week` in this league's scoring}; 0 for a
+        player Sleeper lists with no scored stat. {} when unavailable."""
+        if week is None:
+            return {}
+        try:
+            raw = self.sleeper.get_week_projections(season=season, week=int(week)) or {}
+            settings = (self.sleeper.get_league_info(league_id) or {}).get("scoring_settings") if league_id else None
+            players_db = self.sleeper.get_all_players() or {}
+        except Exception as e:
+            logger.warning(f"Sleeper week {week} projections unavailable ({e}); matchup uses the model.")
+            return {}
+        out: Dict[str, float] = {}
+        for pid, rec in raw.items():
+            pos = str((players_db.get(str(pid)) or {}).get("position") or "").upper()
+            pts = projection_points(rec or {}, scoring, pos, settings)
+            out[str(pid)] = float(pts) if pts is not None else 0.0
+        return out
 
     def _latest_metrics_frame(self, dataset: pd.DataFrame) -> pd.DataFrame:
         """Latest per-player NFL-wide metrics rows with distribution projections and Sleeper ids."""
-        df = add_projection_distributions(dataset)
+        df = add_projection_distributions(dataset, scoring=getattr(self, "_loaded_scoring", None) or SCORING_PPR)
         if df.empty:
             return df
-        key = "player_id" if "player_id" in df.columns else "player_display_name"
-        sort_cols = [c for c in ("season", "week") if c in df.columns]
-        if sort_cols:
-            latest = df.sort_values(sort_cols, kind="stable").groupby(key, sort=False).tail(1).copy()
+        if "week" in df.columns:
+            latest = self._latest_player_rows(df).copy()
         else:
             latest = df.copy()
         if "player_id" in latest.columns:

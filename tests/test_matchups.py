@@ -447,11 +447,84 @@ def test_greedy_fallback_without_roster_positions():
 
 
 def test_rams_player_is_not_on_bye_under_nflverse_la_code():
-    """Sleeper says LAR, nflverse schedules say LA: a Rams starter must not read as on bye."""
+    """Sleeper says LAR, nflverse schedules say LA: a Rams starter must not read as on
+    bye, must get the Rams' implied total (not the opponent's), the opponent's defense,
+    and keep the Sleeper team code in the output."""
     metrics = pd.DataFrame([metrics_row(1, "Rams WR", "WR", "LAR", p50=12.0)])
-    schedules = pd.DataFrame([schedule_row("LA", "KC")])
-    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules)
+    # LA favored by 6 at home, total 50: LA 28.0, KC 22.0
+    schedules = pd.DataFrame([schedule_row("LA", "KC", spread=6.0, total=50.0)])
+    defense = pd.DataFrame([
+        {"defteam": "KC", "def_pass_epa_rate": 0.30, "def_rush_epa_rate": -0.20},
+        {"defteam": "LA", "def_pass_epa_rate": -0.30, "def_rush_epa_rate": 0.20},
+    ])
+    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules, def_epa_df=defense,
+                             weather_fn=lambda *a: None)
     result = advisor.evaluate_lineup(make_overview([player(1, "Rams WR", "WR", "LAR")], [], roster_positions=["WR"]))
-    projections = projections_by_name(result)
-    assert projections["Rams WR"]["status"] != "OUT (bye)"
+    rams = projections_by_name(result)["Rams WR"]
+    assert rams["status"] != "OUT (bye)"
     assert result["optimizer"]["excluded"] == []
+    assert any("vegas ITT 28.0" in n for n in rams["notes"])
+    assert any(n.startswith("KC defense") for n in rams["notes"])
+    assert rams["team"] == "LAR"
+
+
+def test_sleeper_projection_is_the_median_and_model_sets_the_spread():
+    metrics = pd.DataFrame([
+        metrics_row(1, "Sleeper WR", "WR", "KC", p15=6.0, p50=8.0, p85=12.0),
+        metrics_row(2, "Benched QB", "QB", "KC", p50=16.8),
+        metrics_row(3, "Model RB", "RB", "KC", p50=10.0),
+    ])
+    schedules = pd.DataFrame([schedule_row("KC", "DEN", spread=7.0, total=51.0)])  # KC ITT 29
+    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules, weather_fn=lambda *a: None,
+                             sleeper_projections={"1": 16.0, "2": 0.0})
+    result = advisor.evaluate_lineup(make_overview(
+        [player(1, "Sleeper WR", "WR", "KC"), player(2, "Benched QB", "QB", "KC"), player(3, "Model RB", "RB", "KC")],
+        [], roster_positions=["QB", "RB", "WR"],
+    ))
+    proj = projections_by_name(result)
+    wr = proj["Sleeper WR"]
+    assert (wr["floor"], wr["median"], wr["ceiling"]) == (12.0, 16.0, 24.0)  # no ITT boost on top
+    assert wr["projection_source"] == "sleeper"
+    assert proj["Benched QB"]["median"] == 0.0
+    rb = proj["Model RB"]
+    assert rb["projection_source"] == "model" and rb["median"] > 10.0  # model path keeps the ITT boost
+
+
+def test_benching_a_bye_starter_reports_a_positive_gain():
+    """An excluded starter scores 0: swapping in a healthy bench player is a gain."""
+    metrics = pd.DataFrame([
+        metrics_row(1, "Stud Bye RB", "RB", "NYJ", p50=18.0),
+        metrics_row(2, "Bench RB", "RB", "KC", p50=8.0),
+        metrics_row(3, "Starter RB", "RB", "KC", p50=12.0),
+    ])
+    schedules = pd.DataFrame([schedule_row("KC", "DEN")])  # NYJ on bye
+    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules, weather_fn=lambda *a: None)
+    result = advisor.evaluate_lineup(make_overview(
+        [player(1, "Stud Bye RB", "RB", "NYJ"), player(3, "Starter RB", "RB", "KC")],
+        [player(2, "Bench RB", "RB", "KC")], roster_positions=["RB", "RB"],
+    ))
+    bye = projections_by_name(result)["Stud Bye RB"]
+    assert (bye["floor"], bye["median"], bye["ceiling"]) == (0.0, 0.0, 0.0)
+    [swap] = result["start_sit_suggestions"]
+    assert swap["sit"] == "Stud Bye RB" and swap["start"] == "Bench RB"
+    assert swap["projected_gain"] > 0
+
+
+def test_ilp_handles_positional_shortfall_with_flex():
+    """One RB and one WR for RB, RB, WR, FLEX: every FLEX-eligible player is already
+    needed by a short dedicated slot. The ILP must still solve (not fall back to
+    greedy) and report the shortfalls."""
+    metrics = pd.DataFrame([
+        metrics_row(1, "Only RB", "RB", "KC", p50=12.0),
+        metrics_row(2, "WR A", "WR", "KC", p50=10.0),
+    ])
+    schedules = pd.DataFrame([schedule_row("KC", "DEN")])
+    advisor = MatchupAdvisor(metrics_df=metrics, schedules_df=schedules, weather_fn=lambda *a: None)
+    result = advisor.evaluate_lineup(make_overview(
+        [player(1, "Only RB", "RB", "KC"), player(2, "WR A", "WR", "KC")],
+        [], roster_positions=["RB", "RB", "WR", "FLEX"],
+    ))
+    opt = result["optimizer"]
+    assert opt["method"] == "ilp" and opt["fallback_reason"] is None
+    assert sorted(opt["optimal_lineup"]) == ["Only RB", "WR A"]
+    assert any(s.startswith("RB: only 1") for s in opt["shortfalls"])

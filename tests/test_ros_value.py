@@ -11,7 +11,13 @@ from fantasy_intel.analytics.ros_value import (
     evaluate_trade,
     projection_points,
 )
-from fantasy_intel.config import ROS_AVAILABILITY_BY_POS, SCORING_HALF_PPR, SCORING_TEP
+from fantasy_intel.config import (
+    ROS_AVAILABILITY_BY_POS,
+    ROS_NEXT_WEEK_STATUS_AVAILABILITY,
+    ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY,
+    SCORING_HALF_PPR,
+    SCORING_TEP,
+)
 
 WEEKS = [11, 12, 13, 14, 15, 16, 17]
 
@@ -68,12 +74,35 @@ def test_build_outlooks_byes_injuries_and_fallback():
     out = build_outlooks(players, players, proj, playing, WEEKS, "ppr", fallback_ppg={"c": 7.5})
 
     a, b, c = out["a"], out["b"], out["c"]
-    assert a.availability[11] == pytest.approx(0.80)            # questionable, next week
+    assert a.availability[11] == ROS_NEXT_WEEK_STATUS_AVAILABILITY["Questionable"]  # tagged, this week
     assert a.availability[12] == pytest.approx(ROS_AVAILABILITY_BY_POS["WR"])
     assert a.weekly[13] == 0.0 and a.source[13] == "bye"
     assert b.weekly[12] == 0.0 and b.source[12] == "injured"     # IR, no projection
     assert b.weekly[16] == 18.0 and b.availability[16] == ROS_AVAILABILITY_BY_POS["RB"]
     assert c.weekly[12] == 7.5 and c.source[12] == "model"       # healthy, Sleeper silent
+    # untagged this week: the measured untagged rate, not the season-long base rate
+    assert c.availability[11] == ROS_NEXT_WEEK_UNTAGGED_AVAILABILITY["TE"]
+    assert c.availability[12] == ROS_AVAILABILITY_BY_POS["TE"]
+
+
+def test_sleeper_listed_player_without_scored_stats_is_not_model_projected():
+    """Record shapes from the live 2026 week-13 payload: a 4th-string QB listed with
+    only an ADP key, and a WR3 with only return-yard / gp keys. Sleeper expects no
+    offensive points from either; the model fallback must not fill one in."""
+    players = {
+        "dju": {"position": "QB", "team": "LAC", "full_name": "DJU", "injury_status": None},
+        "pw": {"position": "WR", "team": "JAX", "full_name": "PW", "injury_status": "Questionable"},
+        "absent": {"position": "WR", "team": "JAX", "full_name": "Absent", "injury_status": None},
+    }
+    settings = {"pass_yd": 0.04, "pass_td": 4, "rec": 0.5, "rec_yd": 0.1}
+    proj = {w: {"dju": {"adp_dd_ppr": 1000.0}, "pw": {"pr_yd": 12.0, "kr_yd": 20.0, "gp": 1.0, "adp_dd_ppr": 400.0}}
+            for w in WEEKS}
+    playing = {w: {"LAC", "JAX"} for w in WEEKS}
+    out = build_outlooks(players, players, proj, playing, WEEKS, SCORING_HALF_PPR,
+                         fallback_ppg={"dju": 16.8, "pw": 9.0, "absent": 6.0}, scoring_settings=settings)
+    assert all(out["dju"].weekly[w] == 0.0 for w in WEEKS)
+    assert all(out["pw"].weekly[w] == 0.0 for w in WEEKS)
+    assert out["absent"].weekly[12] == 6.0 and out["absent"].source[12] == "model"  # not in payload
 
 
 def test_expected_lineup_respects_slots_and_flex():

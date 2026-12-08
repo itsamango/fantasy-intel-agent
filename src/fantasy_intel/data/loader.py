@@ -149,11 +149,33 @@ def _frame_has_season(df: pd.DataFrame, season: int) -> bool:
     )
 
 
+def _normalize_schedule(df: pd.DataFrame) -> pd.DataFrame:
+    """Regular-season games with game_datetime and implied team totals (idempotent,
+    so cached copies written by older code are normalized the same way)."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df[[c for c in SCHEDULE_COLUMNS if c in df.columns]].copy()
+    if "game_type" in df.columns:
+        df = df[df["game_type"] == "REG"].copy()
+    if "gameday" in df.columns and "gametime" in df.columns:
+        df["game_datetime"] = pd.to_datetime(
+            df["gameday"].astype(str) + " " + df["gametime"].astype(str),
+            errors="coerce",
+        )
+    if "total_line" in df.columns and "spread_line" in df.columns:
+        df["home_itt"] = (df["total_line"] + df["spread_line"]) / 2
+        df["away_itt"] = (df["total_line"] - df["spread_line"]) / 2
+    return df
+
+
 class DataLoader:
     """Fetches, caches, and joins NFL statistics from nflverse/nfl_data_py."""
 
     def __init__(self, cache_dir: Path = CACHE_DIR):
         self.cache_dir = cache_dir
+        # Per-instance schedule memo (a CLI command builds one loader): a failed
+        # refresh is attempted once, not once per caller
+        self._schedule_memo: Dict[int, pd.DataFrame] = {}
 
     def get_weekly_data(self, seasons: Optional[List[int]] = None, force_refresh: bool = False) -> pd.DataFrame:
         """Fetch weekly offensive stats including fantasy points, targets, and air yards."""
@@ -626,51 +648,56 @@ class DataLoader:
         Regular-season games only. spread_line in nflverse schedules is relative to
         the home team with positive meaning home is favored (verified against 2024
         home moneylines), so home_itt = (total + spread) / 2 and away_itt =
-        (total - spread) / 2. gameday/gametime are stadium-local.
+        (total - spread) / 2. gameday/gametime are US Eastern (London games read 09:30).
         """
         if seasons is None:
             seasons = [DEFAULT_SEASON]
 
         dfs = []
+        stale: Dict[int, str] = {}
         for season in seasons:
-            cache_file = self.cache_dir / f"schedules_{season}.parquet"
-            # Live-season schedules carry moving Vegas lines; refresh them
-            ttl = LIVE_SCHEDULE_CACHE_TTL_HOURS if season >= DEFAULT_SEASON else None
-            if _cache_fresh(cache_file, ttl) and not force_refresh:
-                dfs.append(pd.read_parquet(cache_file))
-                continue
+            if not force_refresh and season in self._schedule_memo:
+                df = self._schedule_memo[season]
+            else:
+                df = self._load_schedule(season, force_refresh)
+                self._schedule_memo[season] = df
+            if df.attrs.get("stale_since"):
+                stale[season] = df.attrs["stale_since"]
+            if not df.empty:
+                dfs.append(df)
 
-            try:
-                df = nfl.import_schedules([season])
-            except Exception as e:
-                if cache_file.exists():
-                    # A stale schedule (old Vegas lines) beats none: without it byes vanish
-                    # and played games are re-projected
-                    logger.warning(f"Failed to fetch NFL schedules for {season} ({e}); using cached copy.")
-                    dfs.append(pd.read_parquet(cache_file))
-                else:
-                    logger.warning(f"Failed to fetch NFL schedules for {season}: {e}")
-                continue
+        out = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+        # {season: cache date} for seasons served from an expired cache after a failed
+        # refresh: Vegas lines and flexed kickoff times may be out of date
+        out.attrs["stale_since"] = stale
+        return out
 
-            df = df[[c for c in SCHEDULE_COLUMNS if c in df.columns]].copy()
+    def _load_schedule(self, season: int, force_refresh: bool) -> pd.DataFrame:
+        cache_file = self.cache_dir / f"schedules_{season}.parquet"
+        # Live-season schedules carry moving Vegas lines; refresh them
+        ttl = LIVE_SCHEDULE_CACHE_TTL_HOURS if season >= DEFAULT_SEASON else None
+        if _cache_fresh(cache_file, ttl) and not force_refresh:
+            return _normalize_schedule(pd.read_parquet(cache_file))
 
-            if "game_type" in df.columns:
-                df = df[df["game_type"] == "REG"].copy()
+        try:
+            df = _normalize_schedule(nfl.import_schedules([season]))
+            error = None if not df.empty else "empty response"
+        except Exception as e:
+            df, error = pd.DataFrame(), str(e)
 
-            if "gameday" in df.columns and "gametime" in df.columns:
-                df["game_datetime"] = pd.to_datetime(
-                    df["gameday"].astype(str) + " " + df["gametime"].astype(str),
-                    errors="coerce",
-                )
-
-            if "total_line" in df.columns and "spread_line" in df.columns:
-                df["home_itt"] = (df["total_line"] + df["spread_line"]) / 2
-                df["away_itt"] = (df["total_line"] - df["spread_line"]) / 2
-
+        if error is None:
             df.to_parquet(cache_file, index=False)
-            dfs.append(df)
-
-        return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+            return df
+        if cache_file.exists():
+            # A stale schedule (old Vegas lines) beats none: without it byes vanish
+            # and played games are re-projected. An empty fetch never overwrites it.
+            since = time.strftime("%Y-%m-%d", time.localtime(cache_file.stat().st_mtime))
+            logger.warning(f"Failed to fetch NFL schedules for {season} ({error}); using cached copy from {since}.")
+            cached = _normalize_schedule(pd.read_parquet(cache_file))
+            cached.attrs["stale_since"] = since
+            return cached
+        logger.warning(f"Failed to fetch NFL schedules for {season}: {error}")
+        return pd.DataFrame()
 
     def _expected_teams_by_week(self, season: int) -> Dict[int, int]:
         """Teams scheduled to play each regular-season week (2 x games), {} if unavailable."""
@@ -883,5 +910,9 @@ class DataLoader:
                 "fp_diff": round(per_game_pts - per_game_xfp, 1),
             })
 
-        return pd.DataFrame(rows)
+        df = pd.DataFrame(rows)
+        # One row per player with a constant week: consumers must not treat it as
+        # "played this week" (see FantasyAdvisor._latest_player_rows)
+        df.attrs["source"] = "sleeper_season"
+        return df
 

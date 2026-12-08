@@ -23,7 +23,7 @@
 4. **Sleeper API League & Matchup Integration**:
    - Live query of nationwide trending adds and drops across all fantasy leagues.
    - Filter waiver recommendations specifically against your private Sleeper league's rostered players.
-   - **Matchup & Start/Sit Optimizer**: context-adjusted Floor/Median/Ceiling projections per starter and bench player — scaled by Vegas implied team totals, wind (≥15 mph outdoor downgrade for QBs/deep-threat WRs, RB boost), and opponent defensive EPA funnels — plus favorite/underdog posture detection ($\Delta M$) and an integer-linear-programming optimal lineup with mathematically justified start/sit swaps.
+   - **Matchup & Start/Sit Optimizer**: Floor/Median/Ceiling projections per starter and bench player — the median is Sleeper's weekly projection in your league's scoring (the model sets the floor/ceiling spread), adjusted for wind (≥15 mph outdoor downgrade for QBs/deep-threat WRs, RB boost); players Sleeper does not project fall back to the model scaled by Vegas implied team totals and opponent defensive EPA funnels — plus favorite/underdog posture detection ($\Delta M$) and an integer-linear-programming optimal lineup with mathematically justified start/sit swaps.
 
 5. **Antigravity Custom Skill**:
    - Includes `.agents/skills/fantasy-advisor/SKILL.md` so the agent can pair program and provide fantasy advice natively inside Antigravity!

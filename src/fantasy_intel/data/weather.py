@@ -7,12 +7,15 @@ from typing import Optional, Tuple
 
 import requests
 
+from fantasy_intel.data.teams import sleeper_team_code
+
 logger = logging.getLogger(__name__)
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+SCHEDULE_TZ = "America/New_York"  # nflverse gameday/gametime are US Eastern
 
 # team abbreviation -> (latitude, longitude, dome or retractable roof)
-# Keyed by nflverse team abbreviation as it appears in schedules home_team/away_team.
+# Keyed by Sleeper team code; get_game_wind_forecast also accepts nflverse codes (LA, WSH, ...).
 STADIUM_LOCATIONS: dict[str, Tuple[float, float, bool]] = {
     "ARI": (33.527, -112.262, True),   # State Farm Stadium (retractable)
     "ATL": (33.755, -84.401, True),    # Mercedes-Benz Stadium (retractable)
@@ -56,14 +59,15 @@ DOME_TEAMS = frozenset(
 def get_game_wind_forecast(team: str, game_datetime: datetime) -> Optional[float]:
     """Returns the forecast sustained wind (mph) at game time for a team's home stadium.
 
-    game_datetime must be stadium-local (nflverse schedules gameday/gametime are
-    stadium-local). Returns None for dome/retractable-roof stadiums, unknown teams,
+    game_datetime is naive US Eastern, as nflverse schedules give gameday/gametime;
+    the forecast is requested in Eastern time so the hours line up for every
+    stadium. Returns None for dome/retractable-roof stadiums, unknown teams,
     games beyond the 16-day forecast horizon, or any lookup failure.
     """
     if not team or game_datetime is None:
         return None
 
-    entry = STADIUM_LOCATIONS.get(str(team).upper())
+    entry = STADIUM_LOCATIONS.get(sleeper_team_code(team))
     if entry is None or entry[2]:
         return None
 
@@ -76,7 +80,7 @@ def get_game_wind_forecast(team: str, game_datetime: datetime) -> Optional[float
                 "longitude": longitude,
                 "hourly": "windspeed_10m",
                 "wind_speed_unit": "mph",
-                "timezone": "auto",
+                "timezone": SCHEDULE_TZ,  # match nflverse kickoff times, not stadium-local
                 "forecast_days": 16,
             },
             timeout=10,
