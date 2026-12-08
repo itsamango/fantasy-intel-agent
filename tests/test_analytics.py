@@ -322,3 +322,19 @@ def test_projection_distributions():
     assert starter.iloc[0]["proj_ceiling_p85"] > starter.iloc[0]["proj_median_p50"]
     # Trailing weekly std (10, 16, 8 -> 4.0) is used from week 3 on: ceiling stays above the mean
     assert starter.iloc[2]["proj_ceiling_p85"] > starter.iloc[2]["rolling_xfp_3w"]
+
+
+def test_projection_spread_uses_league_scoring_points():
+    """Half-PPR spread comes from half-PPR weekly points, not PPR (same units as mu)."""
+    rows = []
+    # PPR points swing with receptions (4, 20, 6; SD 8.7) but half-PPR points are flat (7)
+    for week, ppr, half in [(1, 4.0, 7.0), (2, 20.0, 7.0), (3, 6.0, 7.0)]:
+        rows.append({**_wr_row("00-0000001", "Starter WR", targets=8, end_zone_targets=1), "week": week,
+                     "fantasy_points_ppr": ppr, "fantasy_points_half_ppr": half, "proj_ppg": 10.0,
+                     "rolling_xfp_3w": 10.0})
+    df = pd.DataFrame(rows)
+    ppr = add_projection_distributions(df).sort_values("week").iloc[2]
+    half = add_projection_distributions(df, scoring="half_ppr").sort_values("week").iloc[2]
+    assert ppr["proj_ceiling_p85"] - ppr["proj_floor_p15"] > 12.0
+    # no half-PPR variance: falls back to the default 0.42 * mu spread, narrower than PPR's
+    assert half["proj_ceiling_p85"] - half["proj_floor_p15"] < ppr["proj_ceiling_p85"] - ppr["proj_floor_p15"]

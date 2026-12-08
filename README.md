@@ -23,7 +23,7 @@
 4. **Sleeper API League & Matchup Integration**:
    - Live query of nationwide trending adds and drops across all fantasy leagues.
    - Filter waiver recommendations specifically against your private Sleeper league's rostered players.
-   - **Matchup & Start/Sit Optimizer**: context-adjusted Floor/Median/Ceiling projections per starter and bench player — scaled by Vegas implied team totals, wind (≥15 mph outdoor downgrade for QBs/deep-threat WRs, RB boost), and opponent defensive EPA funnels — plus favorite/underdog posture detection ($\Delta M$) and an integer-linear-programming optimal lineup with mathematically justified start/sit swaps.
+   - **Matchup & Start/Sit Optimizer**: Floor/Median/Ceiling projections per starter and bench player — the median is Sleeper's weekly projection in your league's scoring (the model sets the floor/ceiling spread), adjusted for wind (≥15 mph outdoor downgrade for QBs/deep-threat WRs, RB boost); players Sleeper does not project fall back to the model scaled by Vegas implied team totals and opponent defensive EPA funnels — plus favorite/underdog posture detection ($\Delta M$) and an integer-linear-programming optimal lineup with mathematically justified start/sit swaps.
 
 5. **Antigravity Custom Skill**:
    - Includes `.agents/skills/fantasy-advisor/SKILL.md` so the agent can pair program and provide fantasy advice natively inside Antigravity!
@@ -82,6 +82,22 @@ Add your Sleeper username and league ID to also rank 🤝 mutually beneficial 1-
 ```bash
 fantasy-intel trades --username <YOUR_SLEEPER_USERNAME> --league-id <YOUR_SLEEPER_LEAGUE_ID>
 ```
+
+#### Evaluate a Specific Trade (rest-of-season + title odds + market)
+```bash
+fantasy-intel trade-eval --league-id <LEAGUE_ID> --give "Deebo Samuel" --get "Breece Hall" [--json]
+```
+*Simulates both teams' lineups for every remaining week (Sleeper projections, byes, injury tags, random availability, roster limits), measures the trade against each team's waiver-optimized roster, runs 4,000 season simulations on your real schedule and standings to report playoff / bye / title odds before and after, and checks FantasyCalc market value to estimate whether the partner accepts (with sweetener suggestions that never sell low).*
+
+`fantasy-intel trades` uses the same engine to search 1-for-1 / 2-for-1 / 1-for-2 swaps with every roster and ranks them by your change in title odds.
+
+#### Best Waiver Moves (rest-of-season value + title odds)
+```bash
+fantasy-intel waiver-moves --league-id <LEAGUE_ID> [--max-moves 3] [--json]
+```
+*Greedy drop → add swaps ranked by rest-of-season lineup value, with your playoff / title odds after each move, runner-up claims, and a warning when a suggested drop still has trade value.*
+
+`--json` is available on `trade-eval`, `waiver-moves`, `trades`, and `waivers` (stdout is pure JSON; progress goes to stderr).
 
 #### Live Trending Adds & Drops (Sleeper)
 ```bash
